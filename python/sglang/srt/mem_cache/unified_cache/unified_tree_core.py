@@ -55,9 +55,6 @@ from sglang.srt.mem_cache.unified_cache.cache_action import (
     FreeDeviceKVFullOnly,
     UpdatePendingBackupOnNodeSplit,
 )
-from sglang.srt.mem_cache.unified_cache.checkpoint_window_refs import (
-    CheckpointWindowRefs,
-)
 from sglang.srt.mem_cache.unified_cache.component_type import tree_slot_ids
 from sglang.srt.mem_cache.unified_cache.components import (
     BASE_COMPONENT_TYPE,
@@ -538,25 +535,6 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         # The joint_lru policy keeps the joint LRU, on the unified memory pool's
         # Full/SWA trees only (uses_joint_lru).
         self._keeps_joint_lru = uses_joint_lru(params, self.component_types)
-        self._checkpoint_window = None
-        if (
-            envs.SGLANG_ENABLE_CHECKPOINT_AWARE_SWA_EVICTION.get()
-            and not params.disable
-            and params.eviction_policy.lower() == "lru"
-            and params.swa_gates_prefix_match
-            and not self._independent_windows
-            and not params.enable_session_radix_cache
-            and not params.component_registry_override
-            and not params.decoder_swa_bounded_replay
-        ):
-            window = self.component_of(TREE_WINDOW)
-            state = self.component_of(TREE_STATE)
-            if (
-                window is not None
-                and state is not None
-                and not state.host_only_checkpoint
-            ):
-                self._checkpoint_window = window.sliding_window_size
         # The window slot the joint order covers (the tree's one window).
         self.joint_window_type: Optional[ComponentType] = (
             self.slot_id(TREE_WINDOW) if self._keeps_joint_lru else None
@@ -601,13 +579,6 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         self._write_back_queued_count = 0
 
         self.root_node = self._new_node()
-        self.checkpoint_window_refs = (
-            CheckpointWindowRefs(self._checkpoint_window, self.page_size)
-            if self._checkpoint_window
-            and not self.enable_hicache
-            and not self.enable_external_cache_linker
-            else None
-        )
         self.root_node.priority = -sys.maxsize
         self.root_node.key = RadixKey(array("q"), None)
         self.root_node.component_data[BASE_COMPONENT_TYPE].value = []
@@ -671,8 +642,6 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             for node in self._node_arena.values():
                 node.external_cache_stored = False
         self._enable_external_cache_linker = value
-        if value:
-            self.checkpoint_window_refs = None
 
     def is_write_through_compatible(self) -> bool:
         for node in self._node_arena.values():
@@ -1717,8 +1686,6 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         for component in self.components:
             component.redistribute_on_node_split(new_parent=new_node, child=child)
         new_node.parent.children[key.child_key(self.page_size)] = new_node
-        if self.checkpoint_window_refs is not None:
-            self.checkpoint_window_refs.split(new_node, child)
 
         # Buffer-mode dependencies are tracked by the cache, without an ack here.
         action: Optional[CacheAction | ComponentAction] = None
@@ -2777,7 +2744,6 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
     # ==== HiCache ====
 
     def set_hicache_enabled(self) -> None:
-        self.checkpoint_window_refs = None
         self.enable_hicache = True
 
     def set_host_memory_buffer_only(self) -> None:
@@ -3391,10 +3357,6 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         if host_lru.in_list(node):
             host_lru.remove_node(node)
         self.lru_lists[component_type].insert_mru(node)
-        if self.checkpoint_window_refs is not None and component_type == self.slot_id(
-            TREE_STATE
-        ):
-            self.checkpoint_window_refs.update(node, 1)
         if self.joint_lru is not None and component_type == self.joint_window_type:
             self.joint_lru.stamp_swa(node)
         # A value materialized under lock is protected; the last release

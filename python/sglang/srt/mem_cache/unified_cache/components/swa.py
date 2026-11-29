@@ -785,29 +785,17 @@ class SWAComponent(TreeComponent):
             return None
 
         x = self._evict_device_cursor
-        refs = self.tree_core.checkpoint_window_refs
-        if refs is not None:
-            x, free_prefix = refs.victim(x, lru)
-            if free_prefix:
-                page = self.tree_core.page_size
-                needed = self._evict_device_request_cnt - tracker[ct]
-                split_at = min(free_prefix, (needed + page - 1) // page * page)
-                x, action = self.tree_core._split_node(x.key, x, split_at)
-                if action is not None:
-                    cache_actions.append(action)
         assert x.component_data[ct].value is not None
         if (
             self._evict_device_collapse_leaves
             and x in self.tree_core.evictable_device_leaves
             and (not enabled or self._can_evict_leaf_atomically(x))
         ):
-            if x is self._evict_device_cursor:
-                self._evict_device_cursor = (
-                    lru.cursor_next() if enabled else lru.get_prev_no_lock(x)
-                )
+            self._evict_device_cursor = (
+                lru.cursor_next() if enabled else lru.get_prev_no_lock(x)
+            )
             return x.id
-        # Keep the oldest skipped entry as the fallback for the next step.
-        if not enabled and x is self._evict_device_cursor:
+        if not enabled:
             self._evict_device_cursor = lru.get_prev_no_lock(x)
         cd = x.component_data[ct]
         if (
