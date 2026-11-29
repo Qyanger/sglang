@@ -1,9 +1,12 @@
 import unittest
 from array import array
+from dataclasses import replace
+
+import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.managers.req_types import FINISH_LENGTH
-from sglang.srt.mem_cache.base_prefix_cache import EvictParams
+from sglang.srt.mem_cache.base_prefix_cache import EvictParams, InsertParams
 from sglang.srt.mem_cache.common import release_kv_cache
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.checkpoint_window_refs import (
@@ -37,7 +40,7 @@ class TestCheckpointWindowRefs(CustomTestCase):
         trunk = self.edge(root, 10)
         short = self.edge(trunk, 2)
         long = self.edge(trunk, 4)
-        refs = CheckpointWindowRefs(8)
+        refs = CheckpointWindowRefs(8, 1)
         refs.update(short, 1)
         refs.update(long, 1)
         # Both windows use the last four tokens of the trunk. Only the
@@ -57,17 +60,36 @@ class TestCheckpointWindowRefs(CustomTestCase):
         root = self.edge(None, 0)
         nodes = [self.edge(root, 64) for _ in range(3)]
         lru = UnifiedLRUList(CT.SWA, self.slots)
-        refs = CheckpointWindowRefs(64)
+        refs = CheckpointWindowRefs(64, 64)
         for node in nodes:
             lru.insert_mru(node)
             refs.update(node, 1)
         nodes[0].component_data[CT.SWA].lock_ref = 1
         oldest = lru.get_lru_no_lock()
         self.assertIs(oldest, nodes[1])
-        self.assertIs(refs.victim(oldest, lru), oldest)
+        self.assertEqual(refs.victim(oldest, lru), (oldest, 0))
         refs.update(nodes[2], -1)
-        self.assertIs(refs.victim(oldest, lru), nodes[2])
+        self.assertEqual(refs.victim(oldest, lru), (nodes[2], 0))
         self.assertIs(lru.get_lru_no_lock(), oldest)
+
+    def test_union_of_windows_keeps_any_partially_used_page(self):
+        root = self.edge(None, 0)
+        trunk = self.edge(root, 256)
+        lru = UnifiedLRUList(CT.SWA, self.slots)
+        lru.insert_mru(trunk)
+        refs = CheckpointWindowRefs(256, 64)
+        # The two windows use the last 65 and 64 tokens. Two whole pages
+        # are free until the longer window disappears, then three are free.
+        longer = self.edge(trunk, 191)
+        shorter = self.edge(trunk, 192)
+        refs.update(longer, 1)
+        refs.update(shorter, 1)
+        self.assertEqual(refs.victim(trunk, lru), (trunk, 128))
+        refs.update(trunk, 1)
+        self.assertEqual(refs.victim(trunk, lru), (trunk, 0))
+        refs.update(trunk, -1)
+        refs.update(longer, -1)
+        self.assertEqual(refs.victim(trunk, lru), (trunk, 192))
 
 
 class TestCheckpointAwareSWA(UnifiedRadixCacheCoreFixtures, CustomTestCase):
@@ -79,6 +101,52 @@ class TestCheckpointAwareSWA(UnifiedRadixCacheCoreFixtures, CustomTestCase):
         enable_mamba_extra_buffer=True,
         kv_size=2048,
     )
+
+    def test_reclaim_pages_inside_a_partially_covered_edge(self):
+        cfg = replace(self.cfg, sliding_window_size=256)
+        with envs.SGLANG_ENABLE_CHECKPOINT_AWARE_SWA_EVICTION.override(True):
+            cache, alloc, pool = build_fixture(cfg, tree_core_backend="python")
+        tokens = list(range(448))
+        rows = self._alloc(alloc, len(tokens))
+        cache.insert(
+            InsertParams(
+                key=RadixKey(array("q", tokens[:256])),
+                value=rows[:256],
+                allow_missing_mamba=True,
+            )
+        )
+        req = self._make_req(pool)
+        cache.insert(
+            InsertParams(
+                key=RadixKey(array("q", tokens)),
+                value=rows,
+                prev_prefix_len=256,
+                mamba_value=req.kv.mamba_pool_idx.unsqueeze(0),
+            )
+        )
+        # Initially the first four SWA pages belong to a single radix edge.
+        # The checkpoint at 448 needs [192,448), including just its last page.
+        trunk = next(iter(cache.tree_core.root_node.children.values()))
+        self.assertEqual(len(trunk.key), 256)
+        mapping = alloc.full_to_swa_index_mapping
+        original = mapping[rows].clone()
+        self.assertTrue(bool((original > 0).all()))
+        slot = cache.window_sub_pool_of_slot(CT.SWA)
+        before = alloc.swa_available_size()
+        released = 0
+        for demand in (1, 128):
+            result = cache.evict(EvictParams(window_num_tokens={slot: demand}))
+            freed = 64 if demand == 1 else 128
+            released += freed
+            self.assertEqual(result.window_num_tokens_evicted[slot], freed)
+            self.assertEqual(result.num_tokens_evicted, 0)
+            self.assertEqual(alloc.swa_available_size(), before + released)
+            self.assertTrue(bool((mapping[rows[:released]] == 0).all()))
+            torch.testing.assert_close(mapping[rows[released:]], original[released:])
+            hit = match_prefix(cache, tokens)
+            self.assertEqual(hit.full_kv_hit_length, 448)
+            self.assertEqual(hit.device_prefix_len, 448)
+            cache.sanity_check()
 
     def test_historical_fork_survives_two_pages_of_pressure(self):
         with envs.SGLANG_ENABLE_CHECKPOINT_AWARE_SWA_EVICTION.override(True):

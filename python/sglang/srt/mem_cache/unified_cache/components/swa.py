@@ -787,7 +787,14 @@ class SWAComponent(TreeComponent):
         x = self._evict_device_cursor
         refs = self.tree_core.checkpoint_window_refs
         if refs is not None:
-            x = refs.victim(x, lru)
+            x, free_prefix = refs.victim(x, lru)
+            if free_prefix:
+                page = self.tree_core.page_size
+                needed = self._evict_device_request_cnt - tracker[ct]
+                split_at = min(free_prefix, (needed + page - 1) // page * page)
+                x, action = self.tree_core._split_node(x.key, x, split_at)
+                if action is not None:
+                    cache_actions.append(action)
         assert x.component_data[ct].value is not None
         if (
             self._evict_device_collapse_leaves

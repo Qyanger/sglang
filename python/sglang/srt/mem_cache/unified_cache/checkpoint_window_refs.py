@@ -13,11 +13,12 @@ if TYPE_CHECKING:
 class CheckpointWindowRefs:
     """Count resident state windows that intersect each radix edge."""
 
-    def __init__(self, window: int):
+    def __init__(self, window: int, page_size: int):
         self.window = window
+        self.page_size = page_size
         self.refs: dict[UnifiedTreeNode, int] = {}
-        # Only windows ending their backward walk inside an edge need extra
-        # information on split. The offset is measured from the suffix end.
+        # For windows starting inside an edge, keep their covered suffix
+        # lengths. This identifies free pages and preserves coverage on split.
         self.partial: dict[UnifiedTreeNode, Counter[int]] = {}
 
     def update(self, node: UnifiedTreeNode, delta: int) -> None:
@@ -65,10 +66,21 @@ class CheckpointWindowRefs:
         if count:
             self.refs[prefix] = count
 
-    def victim(self, oldest: UnifiedTreeNode, lru: UnifiedLRUList) -> UnifiedTreeNode:
+    def victim(
+        self, oldest: UnifiedTreeNode, lru: UnifiedLRUList
+    ) -> tuple[UnifiedTreeNode, int]:
+        """Return a candidate and the prefix to isolate, or zero for the whole edge."""
         node = oldest
         while node in self.refs:
+            stops = self.partial.get(node)
+            # Each intersection is a suffix. A single full-edge reference
+            # covers every page; otherwise the longest suffix covers the union.
+            if stops and stops.total() == self.refs[node]:
+                free_prefix = len(node.key) - max(stops)
+                free_prefix -= free_prefix % self.page_size
+                if free_prefix:
+                    return node, free_prefix
             node = lru.get_prev_no_lock(node)
             if node is None:
-                return oldest
-        return node
+                return oldest, 0
+        return node, 0

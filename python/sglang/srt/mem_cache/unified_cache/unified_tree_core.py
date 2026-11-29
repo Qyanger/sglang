@@ -602,7 +602,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
 
         self.root_node = self._new_node()
         self.checkpoint_window_refs = (
-            CheckpointWindowRefs(self._checkpoint_window)
+            CheckpointWindowRefs(self._checkpoint_window, self.page_size)
             if self._checkpoint_window
             and not self.enable_hicache
             and not self.enable_external_cache_linker
