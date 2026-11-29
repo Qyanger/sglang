@@ -406,6 +406,8 @@ class MambaComponent(TreeComponent):
         assert params.mamba_value is not None
         if is_new_leaf:
             node.component_data[self.component_type].value = params.mamba_value
+            if self.tree_core.checkpoint_window_refs is not None:
+                self.tree_core.checkpoint_window_refs.update(node, 1)
             self.tree_core.lru_lists[self.component_type].insert_mru(node)
             self.tree_core.component_evictable_size_[self.component_type] += (
                 self.reclaimable_value_len(node)
@@ -550,6 +552,8 @@ class MambaComponent(TreeComponent):
         # Device layer
         if EvictLayer.DEVICE in target and cd.value is not None:
             device_frees[self.component_type].append(cd.value)
+            if self.tree_core.checkpoint_window_refs is not None:
+                self.tree_core.checkpoint_window_refs.update(node, -1)
             freed = self.reclaimable_value_len(node)
             self.tree_core.component_evictable_size_[self.component_type] -= freed
             cd.value = None
